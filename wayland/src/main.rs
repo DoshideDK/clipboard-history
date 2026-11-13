@@ -1387,7 +1387,7 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for App {
         handle: &ExtForeignToplevelHandleV1,
         event: <ExtForeignToplevelHandleV1 as Proxy>::Event,
         (): &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
@@ -1400,7 +1400,7 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for App {
             }
             && let Some((_, _, _, Some(keyboard))) = &this.inner.seats.get(this.inner.seats.active)
         {
-            virtual_keyboard::paste(keyboard);
+            virtual_keyboard::paste(keyboard, conn);
             info!("Sent paste command.");
 
             this.inner.pending_paste = false;
@@ -1416,12 +1416,15 @@ mod virtual_keyboard {
         fs::File,
         io::Write,
         os::fd::{AsFd, OwnedFd},
+        thread,
+        time::Duration,
     };
 
+    use log::warn;
     use ringboard_sdk::core::IoErr;
     use rustix::fs::{MemfdFlags, memfd_create};
     use wayland_client::{
-        QueueHandle,
+        Connection, QueueHandle,
         protocol::{wl_keyboard::KeyState, wl_seat::WlSeat},
     };
     use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
@@ -1432,6 +1435,7 @@ mod virtual_keyboard {
     use crate::{App, CliError};
 
     const PASTE_MOD_SHIFT: u32 = 1;
+    const PASTE_KEY_LEFT_SHIFT: u32 = 42;
     const PASTE_KEY_INSERT: u32 = 110;
     const PASTE_KEYMAP: &[u8] = cr#"
     xkb_keymap {
@@ -1467,10 +1471,36 @@ mod virtual_keyboard {
         Ok(keyboard)
     }
 
-    pub fn paste(keyboard: &ZwpVirtualKeyboardV1) {
+    /// Time given to an input method to forward a key event before the next one is sent.
+    const PASTE_KEY_DELAY: Duration = Duration::from_millis(5);
+
+    pub fn paste(keyboard: &ZwpVirtualKeyboardV1, conn: &Connection) {
+        // Send the key combination like a human would: hold down a real Shift key and
+        // give every event some time to settle.
+        //
+        // - Some compositors (e.g. cosmic-comp >= 1.10) only activate our keymap on the
+        //   first key event and reset the xkb state when doing so, which drops a
+        //   modifier mask sent beforehand. Held keys survive the keymap switch.
+        // - Input methods holding a keyboard grab (e.g. fcitx5) receive our events and
+        //   forward them through their own virtual keyboard with a delay. The modifiers
+        //   of the forwarded Insert key are taken from the seat state at that time, so
+        //   Shift must still be held then.
+        let step = || {
+            if let Err(e) = conn.flush() {
+                warn!("Failed to flush paste key event: {e}");
+            }
+            thread::sleep(PASTE_KEY_DELAY);
+        };
+
         keyboard.modifiers(PASTE_MOD_SHIFT, 0, 0, 0);
-        keyboard.key(1, PASTE_KEY_INSERT, KeyState::Pressed.into());
-        keyboard.key(2, PASTE_KEY_INSERT, KeyState::Released.into());
+        keyboard.key(1, PASTE_KEY_LEFT_SHIFT, KeyState::Pressed.into());
+        keyboard.modifiers(PASTE_MOD_SHIFT, 0, 0, 0);
+        step();
+        keyboard.key(2, PASTE_KEY_INSERT, KeyState::Pressed.into());
+        step();
+        keyboard.key(3, PASTE_KEY_INSERT, KeyState::Released.into());
+        step();
+        keyboard.key(4, PASTE_KEY_LEFT_SHIFT, KeyState::Released.into());
         keyboard.modifiers(0, 0, 0, 0);
     }
 }

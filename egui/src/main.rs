@@ -657,16 +657,16 @@ fn main_ui(
         .input_mut(|input| {
             (0..10).find(|i| {
                 input.consume_key(Modifiers::CTRL, match i {
-                    0 => Key::Num0,
-                    1 => Key::Num1,
-                    2 => Key::Num2,
-                    3 => Key::Num3,
-                    4 => Key::Num4,
-                    5 => Key::Num5,
-                    6 => Key::Num6,
-                    7 => Key::Num7,
-                    8 => Key::Num8,
-                    9 => Key::Num9,
+                    0 => Key::Num1,
+                    1 => Key::Num2,
+                    2 => Key::Num3,
+                    3 => Key::Num4,
+                    4 => Key::Num5,
+                    5 => Key::Num6,
+                    6 => Key::Num7,
+                    7 => Key::Num8,
+                    8 => Key::Num9,
+                    9 => Key::Num0,
                     _ => unreachable!(),
                 })
             })
@@ -804,12 +804,13 @@ fn row_ui(
 
     if ui.next_widget_position().y >= top_position
         && ui.input(|i| i.modifiers.ctrl)
+        && entry.ring() != RingKind::Favorites
         && fast_paste_buffer.try_push(entry_id) == Ok(())
     {
         egui::Area::new(ui.next_auto_id())
             .fixed_pos(ui.next_widget_position())
             .show(ui.ctx(), |ui| {
-                ui.code((fast_paste_buffer.len() - 1).to_string());
+                ui.code((fast_paste_buffer.len() % 10).to_string());
             });
     }
 

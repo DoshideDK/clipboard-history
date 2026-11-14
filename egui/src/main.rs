@@ -8,7 +8,7 @@ use std::{
     ffi::OsStr,
     hash::BuildHasherDefault,
     io::BufReader,
-    str,
+    mem, str,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,9 +22,10 @@ use arrayvec::ArrayVec;
 use eframe::{
     egui,
     egui::{
-        CentralPanel, Event, FontId, Frame, Image, Key, Label, Margin, Modifiers, Panel, Popup,
-        PopupCloseBehavior, Pos2, Response, RichText, ScrollArea, Sense, Stroke, TextEdit,
-        TextFormat, ThemePreference, Ui, Vec2, ViewportBuilder, ViewportCommand, Widget,
+        CentralPanel, Event, FontId, Frame, Image, Key, Label, Margin, Modifiers, Panel,
+        PointerButton, Popup, PopupCloseBehavior, Pos2, Response, RichText, ScrollArea, Sense,
+        Stroke, TextEdit, TextFormat, ThemePreference, Ui, Vec2, ViewportBuilder, ViewportCommand,
+        Widget,
         text::{ByteIndex, LayoutJob, LayoutSection},
     },
 };
@@ -46,10 +47,12 @@ use rustix::{
 };
 
 use crate::{
+    dnd::Dnd,
     loader::RingboardLoader,
     startup::{maintain_single_instance, maybe_open_existing_instance_and_exit, sleep_file_name},
 };
 
+mod dnd;
 mod startup;
 
 #[cfg(feature = "trace")]
@@ -163,6 +166,7 @@ fn main() -> Result<(), eframe::Error> {
             }
 
             Ok(Box::new(App::start(
+                Dnd::new(cc),
                 command_sender,
                 response_receiver,
                 daemon,
@@ -187,6 +191,7 @@ struct App {
 
     state: State,
     daemon: bool,
+    dnd: Option<Dnd>,
 }
 
 #[derive(Default)]
@@ -219,6 +224,13 @@ struct UiState {
     skip_first_focus: bool,
 
     uri_buf: UriBuf,
+
+    /// Set once an image is being dragged out of the window: the compositor
+    /// takes over the pointer so we never see the button being released.
+    drag_started: bool,
+    /// The entry the primary button was pressed on. Tracked manually because
+    /// egui forgets click-only widgets once the pointer moves too far.
+    pressed_entry: Option<u64>,
 }
 
 const URI_PREFIX: &str = "ringboard://";
@@ -246,7 +258,12 @@ impl Default for UriBuf {
 }
 
 impl App {
-    fn start(requests: Sender<Command>, responses: Receiver<Message>, daemon: bool) -> Self {
+    fn start(
+        dnd: Option<Dnd>,
+        requests: Sender<Command>,
+        responses: Receiver<Message>,
+        daemon: bool,
+    ) -> Self {
         let mut state = State::default();
         state.ui.skip_first_focus = true;
         Self {
@@ -254,6 +271,7 @@ impl App {
             responses,
 
             state,
+            dnd,
             daemon: cfg!(not(feature = "wayland"))
                 && {
                     // i3 thinks the closed window is focused if it moves
@@ -324,6 +342,8 @@ fn handle_message(message: Message, State { entries, ui }: &mut State, ctx: &egu
         was_focused: _,
         skip_first_focus: _,
         uri_buf,
+        drag_started: _,
+        pressed_entry: _,
     } = ui;
 
     let mut remove_old_images = |entries| {
@@ -370,6 +390,21 @@ fn handle_message(message: Message, State { entries, ui }: &mut State, ctx: &egu
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if !mem::take(&mut self.state.ui.drag_started) {
+            return;
+        }
+        if let (Some(pos), modifiers) = ctx.input(|i| (i.pointer.interact_pos(), i.modifiers)) {
+            raw_input.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            });
+        }
+        raw_input.events.push(Event::PointerGone);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         for message in self.responses.try_iter() {
             handle_message(message, &mut self.state, ui);
@@ -401,6 +436,7 @@ impl eframe::App for App {
                     ui,
                     &mut self.state,
                     &self.requests,
+                    self.dnd.as_ref(),
                     up_pressed,
                     down_pressed,
                 );
@@ -540,6 +576,7 @@ fn main_ui(
     ui: &mut Ui,
     state_: &mut State,
     requests: &Sender<Command>,
+    dnd: Option<&Dnd>,
     up_pressed: bool,
     down_pressed: bool,
 ) {
@@ -575,6 +612,10 @@ fn main_ui(
     }
     if let Some(e) = &state.last_error {
         show_error(ui, e);
+    }
+
+    if !ui.input(|i| i.pointer.primary_down()) {
+        state.pressed_entry = None;
     }
 
     let mut try_scroll = false;
@@ -641,6 +682,7 @@ fn main_ui(
                 entries,
                 state,
                 requests,
+                dnd,
                 refresh,
                 try_scroll,
                 try_popup,
@@ -683,6 +725,7 @@ fn entry_ui(
     entries: &UiEntries,
     state: &mut UiState,
     requests: &Sender<Command>,
+    dnd: Option<&Dnd>,
     refresh: impl FnMut(&mut UiState),
     try_scroll: bool,
     try_popup: bool,
@@ -700,6 +743,7 @@ fn entry_ui(
                 entries,
                 state,
                 requests,
+                dnd,
                 refresh,
                 entry,
                 try_scroll,
@@ -791,6 +835,7 @@ fn row_ui(
     entries: &UiEntries,
     state: &mut UiState,
     requests: &Sender<Command>,
+    dnd: Option<&Dnd>,
     mut refresh: impl FnMut(&mut UiState),
     &UiEntry { entry, ref cache }: &UiEntry,
     try_scroll: bool,
@@ -824,6 +869,34 @@ fn row_ui(
         frame.content_ui.min_rect() + (frame_data.inner_margin + frame_data.outer_margin),
         Sense::click(),
     );
+
+    // Don't use egui's drag sensing as it would break touch scrolling.
+    if ui.input(|i| i.pointer.primary_pressed()) && response.is_pointer_button_down_on() {
+        state.pressed_entry = Some(entry_id);
+    }
+    if let Some(dnd) = dnd
+        && matches!(cache, UiEntryCache::Image)
+        && !state.drag_started
+        && state.pressed_entry == Some(entry_id)
+        && ui.input(|i| {
+            i.pointer.primary_down()
+                && !i.any_touches()
+                && i.pointer
+                    .press_origin()
+                    .zip(i.pointer.interact_pos())
+                    .is_some_and(|(from, to)| from.distance(to) > 6.)
+        })
+    {
+        state.pressed_entry = None;
+        match dnd.start_drag(entry_id) {
+            Ok(started) => state.drag_started = started,
+            Err(e) => state.last_error = Some(e),
+        }
+        if state.drag_started {
+            ui.request_repaint();
+        }
+    }
+
     let highlighted_id = active_highlighted_id!(state);
 
     if try_scroll {

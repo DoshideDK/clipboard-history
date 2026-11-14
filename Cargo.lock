@@ -809,9 +809,11 @@ dependencies = [
  "font-kit",
  "image",
  "itoa",
+ "raw-window-handle",
  "rustc-hash 2.1.3",
  "rustix 1.1.5",
  "tracy-client",
+ "wayland-client",
 ]
 
 [[package]]
